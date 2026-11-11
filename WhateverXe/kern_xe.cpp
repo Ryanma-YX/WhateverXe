@@ -14028,6 +14028,7 @@ uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t 
 		if (result == 0 && data && offset == 0 && length >= 128) {
 			snprintf(key, sizeof(key), "TGLWEGPort%uEDIDBase", config[0]);
 			IORegistryEntry::getRegistryRoot()->setProperty(key, data, 128);
+			if (address == 0x50) callbackXE->resolveTGLSignalPanel(port, data, length);
 		}
 	}
 	return result;
@@ -14450,6 +14451,7 @@ uint32_t XE::wrapTGLPortDDC(void *port, uint32_t block, uint8_t *data, bool forc
 		char key[40]; snprintf(key, sizeof(key), "TGLWEGPort%uDDC%s", id, block == 1 ? "Base" : "Extension");
 		IORegistryEntry::getRegistryRoot()->setProperty(key, data, 128);
 	}
+	if (r == 0 && data && block == 1) callbackXE->resolveTGLSignalPanel(port, data, 128);
 	return r;
 }
 
@@ -16313,39 +16315,75 @@ void XE::tglSnapshotTransmitter(void *port, bool done, uint32_t result) {
 	}
 }
 
+// Boot-argument independent execution evidence for the internal Combo signal
+// path. Layout (uint32): 0 version, 1 calls, 2 programmed, 3 readback failures,
+// 4 donor fallbacks, 5 last reason, 6 result, 7 DDI, 8 rate, 9 lanes, 10 table,
+// 11 level, 12 swing|emphasis<<8, 13 swing|scalar<<8|cursor<<16|post1<<24,
+// 14 uptime ms, 15 panel source (1 firmware, 2 live EDID), 16..23 per-reason
+// counts for reasons 1..8. Fields 6..15 describe the last internal candidate.
+struct TGLComboEvidence {uint32_t ddi {9},source {},rate {},lanes {},adjust {},table {},level {},coefficients {},result {};};
+static uint32_t tglComboEvidenceState[24] {1};
+static bool tglComboSignalEvidence(uint32_t reason,const TGLComboEvidence &seen) {
+	auto &s=tglComboEvidenceState;
+	__sync_add_and_fetch(&s[1],1);
+	__sync_add_and_fetch(&s[reason==0?2:reason==8?3:4],1);
+	if(reason>=1 && reason<=8)__sync_add_and_fetch(&s[15+reason],1);
+	s[5]=reason;
+	if(reason==0 || reason>=3) {
+		uint64_t ticks,ns;clock_get_uptime(&ticks);absolutetime_to_nanoseconds(ticks,&ns);
+		s[6]=seen.result;s[7]=seen.ddi;s[8]=seen.rate;s[9]=seen.lanes;s[10]=seen.table;s[11]=seen.level;
+		s[12]=seen.adjust;s[13]=seen.coefficients;s[14]=static_cast<uint32_t>(ns/1000000);s[15]=seen.source;
+	}
+	uint32_t copy[24];memcpy(copy,s,sizeof(copy));
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeEDPSignalEvidence",copy,sizeof(copy));
+	return false;
+}
+
 bool XE::tglProgramComboSignal(void *port,uint32_t swing,uint32_t emphasis,void *overrideConfig,uint32_t &result) {
 	auto self=callbackXE;
 	auto p=static_cast<uint8_t *>(port);
 	auto ctl=static_cast<uint8_t *>(self->tglObservationController);
+	TGLComboEvidence seen;
 	if(!p || !ctl || overrideConfig || !self->tglActive || !self->tglComboSignalReady ||
-		self->xeProfile.family!=XELP::Family::TigerLake || !self->firmwarePorts.valid())return false;
+		self->xeProfile.family!=XELP::Family::TigerLake || !self->firmwarePorts.valid())return tglComboSignalEvidence(1,seen);
 	auto config=*reinterpret_cast<uint32_t **>(p+0x548);
-	const auto &panel=self->firmwarePorts.panel;
 	if(!config || config[0]>1 || config[2]!=0 || config[3]!=0 ||
-		*reinterpret_cast<uint32_t *>(p+0x550)!=1 || p[0x117] ||
-		!panel.valid || panel.ddi!=config[0] || (self->firmwarePorts.port[config[0]].flags&0x17))return false;
+		*reinterpret_cast<uint32_t *>(p+0x550)!=1 || p[0x117])return tglComboSignalEvidence(2,seen);
+	// A 0xff firmware panel type is usable only after the live internal EDID
+	// selected exactly one catalogue entry; never a guessed panel index.
+	const auto resolved=__atomic_load_n(&self->tglSignalPanel,__ATOMIC_ACQUIRE);
+	const auto &panel=resolved?*resolved:self->firmwarePorts.panel;
+	seen.ddi=config[0];seen.source=resolved?2:panel.valid?1:0;seen.adjust=swing|(emphasis<<8);
+	if(!panel.valid || panel.ddi!=config[0] || (self->firmwarePorts.port[config[0]].flags&0x17))return tglComboSignalEvidence(3,seen);
 	auto access=*reinterpret_cast<uint8_t **>(p+0x578);
-	if(!access || *reinterpret_cast<void **>(ctl+0xC40)!=access)return false;
+	if(!access || *reinterpret_cast<void **>(ctl+0xC40)!=access)return tglComboSignalEvidence(4,seen);
 	TGLComboSignal selected;
 	const auto lanes=*reinterpret_cast<uint32_t *>(p+0x124);
 	const auto rate=*reinterpret_cast<uint32_t *>(p+0x128);
-	if(!selected.select(config[0],lanes,rate,panel.lowSwing,panel.hobl,swing,emphasis))return false;
+	seen.rate=rate;seen.lanes=lanes;
+	// Linux selects the U/Y HBR2 table by physical GT2 identity.
+	if(!selected.select(config[0],lanes,rate,panel.lowSwing,panel.hobl,swing,emphasis,
+		XELP::ComboPolicy::tigerLake(self->xeProfile.identity)))return tglComboSignalEvidence(5,seen);
+	seen.table=static_cast<uint32_t>(selected.table);seen.level=selected.level;
+	seen.coefficients=selected.swing|(selected.scalar<<8)|(selected.cursor<<16)|(selected.post1<<24);
 	// The native fields identify this very bank. No guessed framebuffer index
 	// or cross-port reads; power must already belong to the training caller.
 	if(*reinterpret_cast<uint32_t *>(p+0x620)!=selected.base+0x804 ||
 		*reinterpret_cast<uint32_t *>(p+0x5C8)!=selected.base+0x28 ||
 		*reinterpret_cast<uint32_t *>(access+0x60)<selected.base+0xBA0 ||
-		!*reinterpret_cast<void **>(access+0x50))return false;
+		!*reinterpret_cast<void **>(access+0x50))return tglComboSignalEvidence(6,seen);
 	const auto main=wrapTGLRegisterRead(access,0x45404);
 	const auto io=wrapTGLRegisterRead(access,0x45454);
 	const uint32_t ioMask=3U<<(2*config[0]);
-	if(main==~0U || io==~0U || (main&3)!=3 || (io&ioMask)!=ioMask)return false;
+	if(main==~0U || io==~0U || (main&3)!=3 || (io&ioMask)!=ioMask)return tglComboSignalEvidence(7,seen);
 	const auto read=[&](uint32_t reg){return wrapTGLRegisterRead(access,reg);};
 	const auto write=[&](uint32_t reg,uint32_t value){wrapTGLRegisterWrite(access,reg,value);};
 	const bool programmed=selected.program(read,write);
 	result=programmed ? 0 : kIOReturnNotReady;
+	seen.result=result;
 	const uint64_t detail[]={rate,lanes,selected.level,selected.low,selected.swing,selected.scalar,selected.post1};
 	tglTransitionRecord(73,true,port,config[0],swing|(emphasis<<8),result,detail,sizeof(detail));
+	tglComboSignalEvidence(programmed?0:8,seen);
 	return true;
 }
 

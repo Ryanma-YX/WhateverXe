@@ -8,6 +8,7 @@ Add experimental Tiger Lake laptop display support and automatic Display 13 tili
 - Add Tiger Lake internal eDP output with EDID-derived color depth, firmware-derived panel setup and brightness control with SSDT-PNLF.
 - Add firmware-selected Tiger Lake USB-C DisplayPort Alt Mode output, including PHY, AUX and lane assignment handling.
 - Keep eDP scrambler settings synchronized with the panel during link training to restore normal output after display sleep.
+- Resolve firmware panel type 0xFF from the live internal-panel EDID and select Tiger Lake U/Y HBR2 Combo PHY signal levels, instead of leaving such panels on the fallback signal path.
 - Remove the `-wex-nopanel` boot argument: it is no longer needed because internal displays are detected automatically on laptops and mini PCs.
 - Select Y-tiled scanout automatically on the supported Display 13 backend, removing the OpenCore `AAPL,GfxYTile` requirement.
 

@@ -77,6 +77,10 @@ private:
 	bool adlnDetected {false};
     XELP::Profile xeProfile;
     XELP::VBT::Ports firmwarePorts;
+    XELP::VBT::PanelCatalog tglSignalPanels;
+    // Published once from the live internal EDID; points into tglSignalPanels.
+    const XELP::VBT::Ports::Panel *tglSignalPanel {};
+    void resolveTGLSignalPanel(void *port,const uint8_t *edid,uint32_t length);
     void xelpReadFirmware(IOPCIDevice *pci);
     void xelpLoadDisplayPool(IOService *provider);
     bool xelpInstallHostRPS(KernelPatcher &,size_t,mach_vm_address_t,size_t);
